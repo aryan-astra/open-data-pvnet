@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 import pytest
 import numpy as np
 import xarray as xr
+import zarr
 import yaml
 import pandas as pd
 from huggingface_hub.utils import EntryNotFoundError
@@ -21,7 +22,11 @@ from open_data_pvnet.utils.data_uploader import (
     _upload_archive,
     upload_to_huggingface,
 )
-from open_data_pvnet.utils.data_downloader import load_zarr_data, restructure_dataset
+from open_data_pvnet.utils.data_downloader import (
+    load_zarr_data,
+    load_zarr_data_for_day,
+    restructure_dataset,
+)
 
 
 # Fixtures
@@ -458,34 +463,47 @@ def test_load_zarr_data_remote(mock_get_mapper, sample_zarr_dataset):
         assert "height" not in ds.coords
 
 
-@patch("zarr.storage.ZipStore")
-def test_load_zarr_data_local(mock_zipstore, sample_zarr_dataset, tmp_path):
-    """Test local loading of Zarr data."""
-    # Create a mock zarr store
-    mock_store = Mock()
-    mock_store._store_version = 2  # Set zarr version
-    mock_zipstore.return_value.__enter__.return_value = mock_store
+@pytest.fixture
+def hourly_archives(tmp_path):
+    """Write two local forecasts with distinct flux values."""
+    day = tmp_path / "2024/01/01"
+    day.mkdir(parents=True)
+    paths = []
+    for hour, values in enumerate(([23, 41], [67, 89])):
+        path = day / f"2024-01-01-{hour:02d}.zarr.zip"
+        ds = xr.Dataset(
+            {"flux": ("x", values)},
+            coords={"forecast_reference_time": hour, "forecast_period": 1, "height": 10},
+        )
+        with zarr.storage.ZipStore(str(path), mode="w") as store:
+            ds.to_zarr(store, group="weather.zarr", consolidated=False)
+        paths.append(path)
+    return paths
 
-    with (
-        patch("xarray.open_zarr") as mock_open_zarr,
-        patch("open_data_pvnet.utils.data_downloader.get_zarr_groups") as mock_get_groups,
-        patch("open_data_pvnet.utils.data_downloader.open_zarr_group") as mock_open_group,
-    ):
-        mock_open_zarr.return_value = sample_zarr_dataset
-        mock_get_groups.return_value = ["group1.zarr"]  # Mock a group
-        mock_open_group.return_value = sample_zarr_dataset
 
-        # Create a temporary zarr file
-        test_file = tmp_path / "test.zarr.zip"
-        test_file.touch()
-
-        # Test local loading
-        ds = load_zarr_data(test_file)
-
-        # Verify the dataset was restructured
+@pytest.mark.parametrize("chunks", [None, {"x": 2}])
+def test_load_zarr_data_local(hourly_archives, chunks, mocker):
+    """Allow deferred reads until the hourly dataset is closed."""
+    close = mocker.spy(zarr.storage.ZipStore, "close")
+    with load_zarr_data(hourly_archives[0], chunks=chunks, download=False) as ds:
         assert "step" in ds.dims
         assert "initialization_time" in ds.coords
         assert "height" not in ds.coords
+        if chunks:
+            assert ds.flux.chunks is not None
+        np.testing.assert_array_equal(ds.flux.values, [[23, 41]])
+    assert close.call_count == 1
+
+
+@pytest.mark.parametrize("chunks", [None, {"x": 2}])
+def test_load_zarr_data_for_day(tmp_path, hourly_archives, chunks, mocker):
+    """Keep all hourly stores readable until the combined dataset is closed."""
+    close = mocker.spy(zarr.storage.ZipStore, "close")
+    with load_zarr_data_for_day(tmp_path, 2024, 1, 1, chunks=chunks, download=False) as ds:
+        if chunks:
+            assert ds.flux.chunks is not None
+        np.testing.assert_array_equal(ds.flux.values, [[[23, 41]], [[67, 89]]])
+    assert close.call_count == len(hourly_archives)
 
 
 def test_load_zarr_data_nonexistent_file():

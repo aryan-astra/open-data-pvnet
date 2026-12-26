@@ -1,3 +1,5 @@
+from contextlib import ExitStack
+
 import zarr
 from pathlib import Path
 import xarray as xr
@@ -124,9 +126,8 @@ def _load_local_zarr(
     logger.info(f"Opening zarr store from {local_path}")
     logger.info(f"File size: {local_path.stat().st_size / (1024*1024):.2f} MB")
 
-    store = None
-    try:
-        store = zarr.storage.ZipStore(str(local_path), mode="r")
+    with ExitStack() as resources:
+        store = resources.enter_context(zarr.storage.ZipStore(str(local_path), mode="r"))
         zarr_groups = get_zarr_groups(store)
 
         datasets = []
@@ -144,10 +145,8 @@ def _load_local_zarr(
         ds = merge_datasets(datasets)
         if restructure:
             ds = restructure_dataset(ds)
+        ds.set_close(resources.pop_all().close)
         return ds
-    finally:
-        if store is not None:
-            store.close()
 
 
 def load_zarr_data(
@@ -170,7 +169,7 @@ def load_zarr_data(
         remote (bool): Whether to load the data lazily from HuggingFace
 
     Returns:
-        xr.Dataset: The loaded (and optionally restructured) dataset
+        xr.Dataset: The loaded dataset. Close it after use to release the local archive.
     """
     try:
         archive_path = Path(archive_path)
@@ -191,7 +190,7 @@ def load_zarr_data(
         raise
 
 
-def load_zarr_data_for_day(  # noqa: C901
+def load_zarr_data_for_day(
     base_path: Path,
     year: int,
     month: int,
@@ -200,11 +199,10 @@ def load_zarr_data_for_day(  # noqa: C901
     remote: bool = False,
     download: bool = True,
 ) -> xr.Dataset:
-    """Load all hourly Zarr datasets for a given day."""
+    """Load a day of forecasts. Close the returned dataset to release all hourly archives."""
     datasets = []
-    stores = []  # Keep track of stores to close them later
 
-    try:
+    with ExitStack() as hours:
         for hour in range(24):
             # Construct paths to match HuggingFace structure
             repo_path = f"data/{year}/{month:02d}/{day:02d}/{year}-{month:02d}-{day:02d}-{hour:02d}.zarr.zip"
@@ -224,30 +222,8 @@ def load_zarr_data_for_day(  # noqa: C901
                 if not local_path.exists() and download:
                     download_from_hf(repo_path, local_path)
 
-                logger.info(f"Opening zarr store from {local_path}")
-                logger.info(f"File size: {local_path.stat().st_size / (1024*1024):.2f} MB")
-
-                store = zarr.storage.ZipStore(str(local_path), mode="r")
-                stores.append(store)  # Keep track of the store
-
-                zarr_groups = get_zarr_groups(store)
-                hour_datasets = []
-
-                for group in zarr_groups:
-                    try:
-                        group_ds = open_zarr_group(store, group, chunks, False)
-                        hour_datasets.append(group_ds)
-                    except Exception as e:
-                        logger.warning(f"Could not open group {group}: {e}")
-                        continue
-
-                if not hour_datasets:
-                    raise ValueError("No valid datasets found in the Zarr store")
-
-                dataset = merge_datasets(hour_datasets)
-                dataset = restructure_dataset(dataset)
-
-                datasets.append(dataset)
+                dataset = _load_local_zarr(local_path, chunks, consolidated=False, restructure=True)
+                datasets.append(hours.enter_context(dataset))
                 logger.info(
                     f"Successfully loaded dataset for {year}-{month:02d}-{day:02d} hour {hour:02d}"
                 )
@@ -263,15 +239,8 @@ def load_zarr_data_for_day(  # noqa: C901
         merged_dataset = xr.concat(datasets, dim="time")
         logger.info(f"Successfully merged {len(datasets)} hourly datasets")
 
+        merged_dataset.set_close(hours.pop_all().close)
         return merged_dataset
-
-    finally:
-        # Close all stores in the finally block
-        for store in stores:
-            try:
-                store.close()
-            except Exception as e:
-                logger.warning(f"Error closing store: {e}")
 
 
 def save_consolidated_zarr(
@@ -357,7 +326,7 @@ def merge_hours_to_day(
         return daily_output
 
     logger.info(f"Loading hourly data from {daily_dir}")
-    daily_dataset = load_zarr_data_for_day(
+    with load_zarr_data_for_day(
         base_path,
         year,
         month,
@@ -365,13 +334,12 @@ def merge_hours_to_day(
         chunks=chunks,
         remote=False,
         download=True,
-    )
+    ) as daily_dataset:
+        logger.info(f"Creating daily directory: {daily_output.parent}")
+        daily_output.parent.mkdir(parents=True, exist_ok=True)
 
-    logger.info(f"Creating daily directory: {daily_output.parent}")
-    daily_output.parent.mkdir(parents=True, exist_ok=True)
-
-    logger.info(f"Saving daily dataset to: {daily_output}")
-    save_consolidated_zarr(daily_dataset, daily_output)
+        logger.info(f"Saving daily dataset to: {daily_output}")
+        save_consolidated_zarr(daily_dataset, daily_output)
     logger.info(f"Successfully created daily file: {daily_output}")
 
     return daily_output

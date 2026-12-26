@@ -1,5 +1,9 @@
-import pytest
+from io import BytesIO
 from unittest.mock import patch
+
+import pytest
+import xarray as xr
+
 from open_data_pvnet.main import (
     configure_parser,
     load_env_and_setup_logger,
@@ -116,6 +120,11 @@ def test_load_env_and_setup_logger_failure(mock_load_env):
 @patch("open_data_pvnet.main.handle_load")
 @patch("open_data_pvnet.main.load_env_and_setup_logger")
 def test_main_metoffice_load(mock_load_env, mock_handle_load):
+    archive = BytesIO()
+    dataset = xr.Dataset()
+    dataset.set_close(archive.close)
+    mock_handle_load.return_value = dataset
+
     # Test metoffice load command
     test_args = [
         "metoffice",
@@ -146,6 +155,7 @@ def test_main_metoffice_load(mock_load_env, mock_handle_load):
             chunks="time:24,latitude:100",
             remote=False,
         )
+    assert archive.closed
 
 
 @patch("open_data_pvnet.main.print")

@@ -474,7 +474,7 @@ def main():
             "chunks": args.chunks,
             "remote": args.remote,
         }
-        handle_load(**load_kwargs)
+        handle_load(**load_kwargs).close()
     elif args.operation == "consolidate":
         consolidate_kwargs = {
             "provider": args.command,
